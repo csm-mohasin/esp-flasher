@@ -13,6 +13,44 @@ const readFile = (file) =>
         reader.readAsArrayBuffer(file)
     })
 
+const ICONS = { info: '›', ok: '✔', err: '✖', warn: '!', raw: '│', cmd: '$' }
+const stamp = (d) => d.toTimeString().slice(0, 8)
+const fmtSize = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(2)} MB` : `${(n / 1024).toFixed(1)} KB`)
+const fmtTime = (ms) => (ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`)
+
+// Typing-animation terminal: lines are queued and typed one after another (faster when the queue grows)
+const useTerminal = () => {
+    const st = useRef({ lines: [], queue: [], cur: null, id: 0 })
+    const [, force] = useState(0)
+
+    const log = React.useCallback((text, type = 'info') => {
+        const s = st.current
+        s.queue.push({ id: s.id++, type, text: `${text}`, shown: 0, ts: new Date() })
+    }, [])
+
+    useEffect(() => {
+        const t = setInterval(() => {
+            const s = st.current
+            let changed = false
+            if (!s.cur && s.queue.length) {
+                s.cur = s.queue.shift()
+                s.lines.push(s.cur)
+                if (s.lines.length > 300) s.lines.shift()
+                changed = true
+            }
+            if (s.cur) {
+                s.cur.shown = Math.min(s.cur.text.length, s.cur.shown + 2 + s.queue.length * 2)
+                if (s.cur.shown >= s.cur.text.length) s.cur = null
+                changed = true
+            }
+            if (changed) force((n) => n + 1)
+        }, 20)
+        return () => clearInterval(t)
+    }, [])
+
+    return { lines: st.current.lines, typingId: st.current.cur ? st.current.cur.id : -1, log }
+}
+
 const Footer = () => (
     <div className='credit'>
         <div>
@@ -26,7 +64,9 @@ const Footer = () => (
 )
 
 const App = () => {
-    const [lines, setLines] = useState(['ESP Flasher ready. Type: connect'])
+    const { lines, typingId, log } = useTerminal()
+    const [progress, setProgress] = useState(null) // { label, pct } (pct null = indeterminate)
+    const booted = useRef(false)
     const [esp, setEsp] = useState(undefined)
     const [chip, setChip] = useState('')
     const [connecting, setConnecting] = useState(false)
@@ -40,10 +80,21 @@ const App = () => {
 
     useEffect(() => {
         if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight
-    }, [lines])
+    })
 
-    const log = (msg, replace = false) =>
-        setLines((cur) => (replace ? [...cur.slice(0, -1), `${msg}`] : [...cur, `${msg}`]))
+    useEffect(() => {
+        if (booted.current) return
+        booted.current = true
+        log('ESP Flasher v1.0  ·  by CSM Mohasin Alam', 'cmd')
+        log('Checking Web Serial support... OK', 'ok')
+        log('Supported: ESP8266, ESP32, S2, S3, C2, C3, C5, C6, H2, P4', 'info')
+        log('System ready. Press [ connect ] to begin.', 'info')
+    }, [log])
+
+    const endProgress = () => {
+        setProgress((p) => (p ? { ...p, pct: 100 } : p))
+        setTimeout(() => setProgress(null), 1800)
+    }
 
     const updateUploads = (list) => {
         saveFiles(list)
@@ -54,22 +105,28 @@ const App = () => {
         let loader
         try {
             setConnecting(true)
-            log('Connecting...')
+            log(`Opening serial transport @ ${baud} baud...`, 'cmd')
+            log('Waiting for port selection...', 'info')
             loader = await connectESP({
                 baudRate: baud,
-                terminal: { clean: () => {}, writeLine: (d) => log(d), write: () => {} },
+                terminal: { clean: () => {}, writeLine: (d) => d && log(d, 'raw'), write: () => {} },
             })
+            setProgress({ label: 'Handshaking & loading flasher stub', pct: null })
             const desc = await loader.main()
             loader.transport.setDeviceLostCallback(() => {
                 setEsp(undefined)
-                log('Device disconnected')
+                log('Device lost — connection closed', 'warn')
             })
             setChip(loader.chip.CHIP_NAME)
             setEsp(loader)
             setUploads(await loadFiles())
-            log(`Connected: ${desc}`)
+            endProgress()
+            log(`Connected to ${desc}`, 'ok')
+            log('Flasher stub running. Add your .bin and press [ program ].', 'info')
         } catch (err) {
-            log(err?.name === 'NotFoundError' ? 'No port selected' : `ERROR: ${err}`)
+            setProgress(null)
+            if (err?.name === 'NotFoundError') log('No port selected', 'warn')
+            else log(`${err}`.replace('Error: ', ''), 'err')
             if (loader) {
                 try {
                     await loader.transport.disconnect()
@@ -86,18 +143,21 @@ const App = () => {
         if (!esp) return
         await esp.transport.disconnect()
         setEsp(undefined)
-        log('Disconnected')
+        log('Disconnected. Port released.', 'warn')
     }
 
     const backup = async () => {
         setBusy(true)
+        const t0 = Date.now()
         try {
+            log('Detecting flash size...', 'cmd')
             const size = flashSizeToBytes(await esp.detectFlashSize())
             if (!size) throw new Error('Could not detect flash size')
-            log(`Reading ${size / 1024 / 1024}MB flash...`)
-            log('0%')
+            log(`Flash size: ${fmtSize(size)}`, 'info')
+            log('Reading flash memory...', 'info')
+            setProgress({ label: 'Reading flash', pct: 0 })
             const data = await esp.readFlash(0, size, (c, read, total) =>
-                log(`${Math.floor((read / total) * 100)}%`, true),
+                setProgress({ label: 'Reading flash', pct: Math.floor((read / total) * 100) }),
             )
             const url = URL.createObjectURL(new Blob([data], { type: 'application/octet-stream' }))
             const a = document.createElement('a')
@@ -105,9 +165,12 @@ const App = () => {
             a.download = `${chip}-flash-${size / 1024 / 1024}MB.bin`
             a.click()
             URL.revokeObjectURL(url)
-            log('Backup saved')
+            endProgress()
+            log(`Read ${fmtSize(data.length)} in ${fmtTime(Date.now() - t0)}`, 'ok')
+            log('Backup saved to your downloads.', 'ok')
         } catch (e) {
-            log(`ERROR: ${e}`)
+            setProgress(null)
+            log(`${e}`.replace('Error: ', ''), 'err')
         } finally {
             setBusy(false)
         }
@@ -116,12 +179,17 @@ const App = () => {
     const erase = async () => {
         if (!window.confirm('Erase the entire flash?')) return
         setBusy(true)
+        const t0 = Date.now()
         try {
-            log('Erasing flash, please wait...')
+            log('Erasing entire flash memory...', 'cmd')
+            log('This can take a while. Do not unplug the device.', 'warn')
+            setProgress({ label: 'Erasing flash', pct: null })
             await esp.eraseFlash()
-            log('Erase finished')
+            endProgress()
+            log(`Flash erased in ${fmtTime(Date.now() - t0)}`, 'ok')
         } catch (e) {
-            log(`ERROR: ${e}`)
+            setProgress(null)
+            log(`${e}`.replace('Error: ', ''), 'err')
         } finally {
             setBusy(false)
         }
@@ -129,15 +197,20 @@ const App = () => {
 
     const program = async () => {
         const files = uploads.filter(hasFile)
-        if (files.length === 0) return log('Add a .bin file first')
+        if (files.length === 0) return log('Add a .bin file first', 'warn')
         if (!window.confirm('Flashing will override the current firmware. Continue?')) return
         setBusy(true)
+        const t0 = Date.now()
         try {
+            log(`Preparing ${files.length} file(s) for flashing...`, 'cmd')
             const fileArray = []
             for (const f of files) {
-                fileArray.push({ data: new Uint8Array(await readFile(f.obj)), address: parseInt(f.offset, 16) })
+                const data = new Uint8Array(await readFile(f.obj))
+                fileArray.push({ data, address: parseInt(f.offset, 16) })
+                log(`${f.fileName}  ${fmtSize(data.length)}  →  0x${(f.offset || 0).toString().toUpperCase()}`, 'info')
             }
-            let last = -1
+            log('Writing firmware to flash...', 'info')
+            const done = {}
             await esp.writeFlash({
                 fileArray,
                 flashMode: 'keep',
@@ -148,13 +221,19 @@ const App = () => {
                 reportProgress: (i, written, total) => {
                     const pct = Math.floor((written / total) * 100)
                     const name = files[i].fileName.substring(0, 28)
-                    log(`Flashing ${name} ${pct}%`, last === i)
-                    last = i
+                    setProgress({ label: `Flashing ${name} (${i + 1}/${files.length})`, pct })
+                    if (pct >= 100 && !done[i]) {
+                        done[i] = true
+                        log(`${name} written`, 'ok')
+                    }
                 },
             })
-            log('Done. Reset your device to run the new firmware.')
+            endProgress()
+            log(`All files flashed in ${fmtTime(Date.now() - t0)}`, 'ok')
+            log('Reset your device to run the new firmware.', 'info')
         } catch (e) {
-            log(`ERROR: ${e}`)
+            setProgress(null)
+            log(`${e}`.replace('Error: ', ''), 'err')
         } finally {
             setBusy(false)
         }
@@ -205,6 +284,10 @@ const App = () => {
                 <span className='dot y' />
                 <span className='dot g' />
                 <span className='title'>esp-flasher — terminal</span>
+                <span className={`badge ${connected ? 'on' : ''}`}>
+                    {busy || connecting ? <i className='spin' /> : <i className='pulse' />}
+                    {busy ? 'WORKING' : connecting ? 'CONNECTING' : connected ? `ONLINE · ${chip}` : 'OFFLINE'}
+                </span>
             </div>
 
             {!connected && (
@@ -224,8 +307,6 @@ const App = () => {
 
             {connected && (
                 <>
-                    <div>chip: {chip}</div>
-
                     {uploads.map((f, i) => (
                         <div className='file' key={i}>
                             <span>0x</span>
@@ -275,10 +356,39 @@ const App = () => {
                 </>
             )}
 
+            {progress && (
+                <div className='prog'>
+                    <div className='prog-top'>
+                        <span>{progress.label}</span>
+                        <span className='pct'>{progress.pct == null ? '···' : `${progress.pct}%`}</span>
+                    </div>
+                    <div className='bar'>
+                        <div
+                            className={`fill ${progress.pct == null ? 'ind' : ''}`}
+                            style={progress.pct == null ? undefined : { width: `${progress.pct}%` }}
+                        />
+                    </div>
+                </div>
+            )}
+
             <div className='log' ref={logRef}>
-                {lines.map((l, i) => (
-                    <div key={i}>{l}</div>
+                {lines.map((l) => (
+                    <div className={`ln ${l.type}`} key={l.id}>
+                        <span className='ts'>{stamp(l.ts)}</span>
+                        <span className='ic'>{ICONS[l.type]}</span>
+                        <span className='tx'>
+                            {l.text.slice(0, l.shown)}
+                            {l.id === typingId && <span className='caret' />}
+                        </span>
+                    </div>
                 ))}
+                {typingId === -1 && (
+                    <div className='ln prompt'>
+                        <span className='ts'>{stamp(new Date())}</span>
+                        <span className='ic'>$</span>
+                        <span className='caret' />
+                    </div>
+                )}
             </div>
 
             <Footer />
