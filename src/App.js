@@ -54,7 +54,8 @@ const Footer = () => (
 )
 
 const App = () => {
-    const { lines, typingId, log, bar, setBar } = useTerminal()
+    const { lines, typingId, log, bar } = useTerminal()
+    const [progress, setProgress] = useState(null) // { label, pct } (pct null = indeterminate)
     const booted = useRef(false)
     const [tab, setTab] = useState('flash')
     const [esp, setEsp] = useState(undefined)
@@ -81,6 +82,11 @@ const App = () => {
         log('[3/3] System ready. Press [ connect ] to begin.', 'step')
     }, [log])
 
+    const endProgress = () => {
+        setProgress((p) => (p ? { ...p, pct: 100 } : p))
+        setTimeout(() => setProgress(null), 1800)
+    }
+
     const updateUploads = (list) => {
         saveFiles(list)
         setUploads(list)
@@ -98,9 +104,8 @@ const App = () => {
             })
             log('Port selected & opened', 'ok')
             log('[2/4] Handshake with ROM bootloader', 'step')
-            const b = bar('Syncing + uploading flasher stub')
+            setProgress({ label: 'Handshaking & loading flasher stub', pct: null })
             const desc = await loader.main()
-            setBar(b, 100)
             loader.transport.setDeviceLostCallback(() => {
                 setEsp(undefined)
                 log('Device lost — connection closed', 'warn')
@@ -108,6 +113,7 @@ const App = () => {
             setChip(loader.chip.CHIP_NAME)
             setEsp(loader)
             setUploads(await loadFiles())
+            endProgress()
             log(`[3/4] Connected to ${desc}`, 'step')
             try {
                 const mac = await loader.chip.readMac(loader)
@@ -123,6 +129,7 @@ const App = () => {
             }
             log('[4/4] Flasher stub running. Add your .bin and press [ program ].', 'ok')
         } catch (err) {
+            setProgress(null)
             if (err?.name === 'NotFoundError') log('No port selected', 'warn')
             else log(clean(err), 'err')
             if (loader) {
@@ -155,9 +162,10 @@ const App = () => {
             if (!size) throw new Error('Could not detect flash size')
             log(`Flash size: ${fmtSize(size)}  (0x0 → 0x${size.toString(16).toUpperCase()})`, 'info')
             log('[2/4] Reading flash memory', 'step')
-            const b = bar('Reading flash', 0)
-            const data = await esp.readFlash(0, size, (c, read, total) => setBar(b, Math.floor((read / total) * 100)))
-            setBar(b, 100)
+            setProgress({ label: 'Reading flash', pct: 0 })
+            const data = await esp.readFlash(0, size, (c, read, total) =>
+                setProgress({ label: 'Reading flash', pct: Math.floor((read / total) * 100) }),
+            )
             log('[3/4] Building download file', 'step')
             const url = URL.createObjectURL(new Blob([data], { type: 'application/octet-stream' }))
             const a = document.createElement('a')
@@ -165,8 +173,10 @@ const App = () => {
             a.download = `${chip}-flash-${size / 1024 / 1024}MB.bin`
             a.click()
             URL.revokeObjectURL(url)
+            endProgress()
             log(`[4/4] Read ${fmtSize(data.length)} in ${fmtTime(Date.now() - t0)} — backup saved to downloads`, 'ok')
         } catch (e) {
+            setProgress(null)
             log(clean(e), 'err')
         } finally {
             setBusy(false)
@@ -181,11 +191,12 @@ const App = () => {
             log('[1/3] Preparing full chip erase', 'step')
             log('This can take a while. Do not unplug the device.', 'warn')
             log('[2/3] Erasing flash memory', 'step')
-            const b = bar('Erasing flash')
+            setProgress({ label: 'Erasing flash', pct: null })
             await esp.eraseFlash()
-            setBar(b, 100)
+            endProgress()
             log(`[3/3] Flash erased in ${fmtTime(Date.now() - t0)}`, 'ok')
         } catch (e) {
+            setProgress(null)
             log(clean(e), 'err')
         } finally {
             setBusy(false)
@@ -211,7 +222,8 @@ const App = () => {
             log(`[2/4] Compressing image (zlib) · total ${fmtSize(totalBytes)}`, 'step')
             log('[3/4] Writing firmware to flash', 'step')
             const done = {}
-            const bars = {}
+            const last = {}
+            const t1 = {}
             await esp.writeFlash({
                 fileArray,
                 flashMode: 'keep',
@@ -223,18 +235,30 @@ const App = () => {
                     const pct = Math.floor((written / total) * 100)
                     const name = files[i].fileName.substring(0, 28)
                     const label = `${name} (${i + 1}/${files.length})`
-                    if (!bars[i]) bars[i] = bar(label, 0)
-                    setBar(bars[i], pct, label)
+                    if (!t1[i]) t1[i] = Date.now()
+                    setProgress({ label: `Flashing ${label}`, pct })
+                    if (last[i] !== pct) {
+                        last[i] = pct
+                        const size = fileArray[i].data.length
+                        const done_b = Math.floor((size * written) / total)
+                        const addr = '0x' + (fileArray[i].address + done_b).toString(16).toUpperCase().padStart(8, '0')
+                        const sec = Math.max((Date.now() - t1[i]) / 1000, 0.001)
+                        log(`Writing at ${addr}... (${pct}%)`, 'info', true)
+                        log(`Wrote ${fmtSize(done_b)} of ${fmtSize(size)} · ${(done_b / 1024 / sec).toFixed(1)} KB/s`, 'raw', true)
+                        bar(addr, pct)
+                    }
                     if (pct >= 100 && !done[i]) {
                         done[i] = true
                         log(`${name} written`, 'ok')
                     }
                 },
             })
+            endProgress()
             const ms = Date.now() - t0
             log(`[4/4] ${fmtSize(totalBytes)} flashed in ${fmtTime(ms)} (${(totalBytes / 1024 / (ms / 1000)).toFixed(1)} KB/s)`, 'ok')
             log('Reset your device to run the new firmware.', 'info')
         } catch (e) {
+            setProgress(null)
             log(clean(e), 'err')
         } finally {
             setBusy(false)
@@ -366,6 +390,21 @@ const App = () => {
                             </button>
                         </div>
                     </>
+                )}
+
+                {progress && (
+                    <div className='prog'>
+                        <div className='prog-top'>
+                            <span>{progress.label}</span>
+                            <span className='pct'>{progress.pct == null ? '···' : `${progress.pct}%`}</span>
+                        </div>
+                        <div className='bar'>
+                            <div
+                                className={`fill ${progress.pct == null ? 'ind' : ''}`}
+                                style={progress.pct == null ? undefined : { width: `${progress.pct}%` }}
+                            />
+                        </div>
+                    </div>
                 )}
 
                 <div className='log' ref={logRef}>

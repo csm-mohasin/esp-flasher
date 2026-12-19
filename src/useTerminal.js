@@ -11,14 +11,14 @@ const useTerminal = () => {
         return item
     }
 
-    const log = React.useCallback((text, type = 'info') => {
+    const log = React.useCallback((text, type = 'info', instant = false) => {
         const s = st.current
-        return push({ id: s.id++, type, text: `${text}`, shown: 0, ts: new Date() })
+        return push({ id: s.id++, type, text: `${text}`, shown: 0, ts: new Date(), instant })
     }, [])
 
     const bar = React.useCallback((label, pct = null) => {
         const s = st.current
-        return push({ id: s.id++, type: 'bar', label, pct, text: '', shown: 0, ts: new Date() })
+        return push({ id: s.id++, type: 'bar', label, pct, text: '', shown: 0, ts: new Date(), instant: true })
     }, [])
 
     const setBar = React.useCallback((item, pct, label) => {
@@ -31,6 +31,13 @@ const useTerminal = () => {
         const t = setInterval(() => {
             const s = st.current
             let changed = false
+            while (!s.cur && s.queue.length && s.queue[0].instant) {
+                const it = s.queue.shift()
+                it.shown = it.text.length
+                s.lines.push(it)
+                changed = true
+            }
+            if (s.lines.length > 2000) s.lines.splice(0, s.lines.length - 2000)
             if (!s.cur && s.queue.length) {
                 s.cur = s.queue.shift()
                 s.lines.push(s.cur)
